@@ -9,7 +9,7 @@ use std::{
 };
 
 use assert_matches::assert_matches;
-use bytes::{BufMut, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use futures_util::{sink::SinkExt, TryStreamExt};
 use parking_lot::Mutex;
 use pea2pea::{
@@ -20,12 +20,16 @@ use tokio::{
     sync::mpsc::{self, Receiver, Sender},
     time::timeout,
 };
-use tokio_util::codec::{Decoder, Encoder, Framed, LengthDelimitedCodec};
+use tokio_util::codec::{Decoder, Encoder, Framed};
 use tracing::*;
 
 use crate::{
     protocol::{
-        message::{Message, MessageHeader},
+        message::{
+            checksum,
+            constants::{HEADER_LEN, MAGIC, MAGIC_LEN},
+            Message, MessageHeader,
+        },
         payload::{codec::Codec, Nonce, Version},
     },
     tools::message_filter::{Filter, MessageFilter},
@@ -474,22 +478,57 @@ impl Pea2Pea for InnerNode {
 }
 
 // TODO: move to protocol
+/// Maximum accepted message body. A full 2,000-header response is nearly 3 MiB.
+/// Keep a hard bound while allowing that legitimate response through.
+const MAX_FRAME_BODY_LENGTH: usize = 4 * 1024 * 1024;
+/// Bound work spent ignoring extension messages before any useful response.
+const MAX_CONSECUTIVE_UNKNOWN_MESSAGES: usize = 64;
+
 pub struct MessageCodec {
-    codec: LengthDelimitedCodec,
+    magic: [u8; MAGIC_LEN],
+    consecutive_unknown_messages: usize,
+    crawler_only: bool,
 }
 
 impl Default for MessageCodec {
     fn default() -> Self {
         Self {
-            codec: LengthDelimitedCodec::builder()
-                .length_adjustment(24)
-                .length_field_offset(16)
-                .little_endian()
-                .num_skip(0)
-                // The biggest currently observed frame was 627412 bytes long, so taking some reserve
-                // to catch frames up to 1MB.
-                .max_frame_length(1048576)
-                .new_codec(),
+            magic: MAGIC,
+            consecutive_unknown_messages: 0,
+            crawler_only: false,
+        }
+    }
+}
+
+impl MessageCodec {
+    /// Decode only the messages used by the crawler. Other valid frames are
+    /// ignored before their payload parser runs, reducing the exposed protocol
+    /// surface while retaining full parsing for synthetic-node conformance tests.
+    pub fn crawler() -> Self {
+        Self {
+            crawler_only: true,
+            ..Self::default()
+        }
+    }
+
+    fn accepts_command(&self, command: [u8; 12]) -> bool {
+        use crate::protocol::message::constants::*;
+
+        if self.crawler_only {
+            matches!(
+                command,
+                VERSION_COMMAND
+                    | VERACK_COMMAND
+                    | PING_COMMAND
+                    | PONG_COMMAND
+                    | GETADDR_COMMAND
+                    | ADDR_COMMAND
+                    | HEADERS_COMMAND
+                    | GETHEADERS_COMMAND
+                    | GETDATA_COMMAND
+            )
+        } else {
+            Message::supports_command(command)
         }
     }
 }
@@ -499,16 +538,58 @@ impl Decoder for MessageCodec {
     type Error = io::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        let mut bytes = if let Some(bytes) = self.codec.decode(src)? {
-            bytes
-        } else {
-            return Ok(None);
-        };
+        loop {
+            if src.len() < HEADER_LEN {
+                return Ok(None);
+            }
 
-        let header = MessageHeader::decode(&mut bytes)?;
-        let message = Message::decode(header.command, &mut bytes)?;
+            // Validate the header before buffering its advertised body. Network magic
+            // validates framing only; networks sharing magic need a separate chain proof.
+            let header = MessageHeader::decode(&mut &src[..HEADER_LEN])?;
+            if header.magic != self.magic {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "wrong network message magic",
+                ));
+            }
+            if header.body_length as usize > MAX_FRAME_BODY_LENGTH {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "message body exceeds size limit",
+                ));
+            }
+            let frame_length = HEADER_LEN + header.body_length as usize;
+            if src.len() < frame_length {
+                return Ok(None);
+            }
 
-        Ok(Some(message))
+            let mut frame = src.split_to(frame_length);
+            frame.advance(HEADER_LEN);
+            if checksum(&frame) != header.checksum {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "invalid message checksum",
+                ));
+            }
+
+            if !self.accepts_command(header.command) {
+                self.consecutive_unknown_messages += 1;
+                if self.consecutive_unknown_messages > MAX_CONSECUTIVE_UNKNOWN_MESSAGES {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "too many ignored messages",
+                    ));
+                }
+                // Extensions such as sendheaders/sendcmpct must not prevent a peer
+                // from answering the next supported request. The bound above also
+                // prevents a buffered extension flood from monopolizing the executor.
+                continue;
+            }
+
+            let message = Message::decode(header.command, &mut frame)?;
+            self.consecutive_unknown_messages = 0;
+            return Ok(Some(message));
+        }
     }
 }
 
@@ -727,5 +808,223 @@ impl Handshake for InnerNode {
 impl Disconnect for InnerNode {
     async fn handle_disconnect(&self, addr: SocketAddr) {
         self.handshake_infos.lock().remove(&addr);
+    }
+}
+
+#[cfg(test)]
+mod codec_tests {
+    use super::*;
+    use crate::protocol::{
+        message::constants::{
+            ADDR_COMMAND, BLOCK_COMMAND, COMMAND_LEN, GETADDR_COMMAND, GETDATA_COMMAND,
+            GETHEADERS_COMMAND, HEADERS_COMMAND, MAGIC_MAINNET, MAGIC_TESTNET, PING_COMMAND,
+            PONG_COMMAND, REJECT_COMMAND, TX_COMMAND, VERACK_COMMAND, VERSION_COMMAND,
+        },
+        payload::VarInt,
+    };
+
+    fn codec(magic: [u8; MAGIC_LEN]) -> MessageCodec {
+        MessageCodec {
+            magic,
+            consecutive_unknown_messages: 0,
+            crawler_only: false,
+        }
+    }
+
+    fn frame(magic: [u8; MAGIC_LEN], command: [u8; COMMAND_LEN], body: &[u8]) -> BytesMut {
+        let mut bytes = BytesMut::new();
+        let mut header = MessageHeader::new(command, body);
+        header.magic = magic;
+        header.encode(&mut bytes).unwrap();
+        bytes.put_slice(body);
+        bytes
+    }
+
+    #[test]
+    fn validates_mainnet_and_testnet_framing_without_claiming_chain_identity() {
+        for magic in [MAGIC_MAINNET, MAGIC_TESTNET] {
+            let mut bytes = frame(magic, VERACK_COMMAND, &[]);
+            assert_eq!(
+                codec(magic).decode(&mut bytes).unwrap(),
+                Some(Message::Verack)
+            );
+            assert!(bytes.is_empty());
+        }
+        // A fork sharing mainnet magic also passes framing; only the crawler's
+        // separate known-header challenge establishes that the peer serves Zcash.
+        let mut shared_magic_frame = frame(MAGIC_MAINNET, VERACK_COMMAND, &[]);
+        assert!(codec(MAGIC_MAINNET)
+            .decode(&mut shared_magic_frame)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn rejects_wrong_magic_before_waiting_for_body() {
+        let mut bytes = frame(MAGIC_TESTNET, PING_COMMAND, &[0; 8]);
+        bytes.truncate(HEADER_LEN);
+        let err = codec(MAGIC_MAINNET).decode(&mut bytes).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn rejects_corrupt_checksum_before_parsing_or_ignoring() {
+        for command in [PING_COMMAND, *b"sendcmpct\0\0\0"] {
+            let mut bytes = frame(MAGIC_MAINNET, command, &[0; 8]);
+            bytes[HEADER_LEN] ^= 1;
+            assert_eq!(
+                codec(MAGIC_MAINNET).decode(&mut bytes).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn buffers_partial_frames_and_rejects_truncated_eof() {
+        let mut bytes = frame(MAGIC_MAINNET, PING_COMMAND, &[0; 8]);
+        let last_byte = bytes.split_off(bytes.len() - 1);
+        let mut decoder = codec(MAGIC_MAINNET);
+        let original = bytes.clone();
+        assert!(decoder.decode(&mut bytes).unwrap().is_none());
+        assert_eq!(bytes, original);
+        assert!(decoder.decode_eof(&mut bytes).is_err());
+        bytes.extend_from_slice(&last_byte);
+        assert!(matches!(
+            decoder.decode(&mut bytes).unwrap(),
+            Some(Message::Ping(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_oversized_advertised_body_without_buffering() {
+        let mut bytes = frame(MAGIC_MAINNET, HEADERS_COMMAND, &[]);
+        bytes[16..20].copy_from_slice(&((MAX_FRAME_BODY_LENGTH + 1) as u32).to_le_bytes());
+        assert_eq!(
+            codec(MAGIC_MAINNET).decode(&mut bytes).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn rejects_supported_messages_with_trailing_or_missing_body_bytes() {
+        for (command, body) in [
+            (VERACK_COMMAND, vec![0]),
+            (PING_COMMAND, vec![0; 9]),
+            (PING_COMMAND, vec![0; 7]),
+        ] {
+            let mut bytes = frame(MAGIC_MAINNET, command, &body);
+            assert_eq!(
+                codec(MAGIC_MAINNET).decode(&mut bytes).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn ignores_extension_commands_and_delivers_following_supported_message() {
+        let mut bytes = BytesMut::new();
+        for command in [*b"sendheaders\0", *b"sendcmpct\0\0\0", *b"cmpctheaders"] {
+            bytes.extend_from_slice(&frame(MAGIC_MAINNET, command, &[]));
+        }
+        bytes.extend_from_slice(&frame(MAGIC_MAINNET, VERACK_COMMAND, &[]));
+        assert_eq!(
+            codec(MAGIC_MAINNET).decode(&mut bytes).unwrap(),
+            Some(Message::Verack)
+        );
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn bounds_unknown_message_floods_even_across_read_chunks() {
+        let mut decoder = codec(MAGIC_MAINNET);
+        for _ in 0..MAX_CONSECUTIVE_UNKNOWN_MESSAGES {
+            let mut bytes = frame(MAGIC_MAINNET, *b"sendheaders\0", &[]);
+            assert!(decoder.decode(&mut bytes).unwrap().is_none());
+        }
+        let mut bytes = frame(MAGIC_MAINNET, *b"sendheaders\0", &[]);
+        assert_eq!(
+            decoder.decode(&mut bytes).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+
+        let mut bytes = BytesMut::new();
+        for _ in 0..=MAX_CONSECUTIVE_UNKNOWN_MESSAGES {
+            bytes.extend_from_slice(&frame(MAGIC_MAINNET, *b"sendheaders\0", &[]));
+        }
+        assert!(codec(MAGIC_MAINNET).decode(&mut bytes).is_err());
+    }
+
+    #[test]
+    fn supported_messages_reset_unknown_message_budget() {
+        let mut decoder = codec(MAGIC_MAINNET);
+        for _ in 0..2 {
+            let mut bytes = BytesMut::new();
+            for _ in 0..MAX_CONSECUTIVE_UNKNOWN_MESSAGES {
+                bytes.extend_from_slice(&frame(MAGIC_MAINNET, *b"sendheaders\0", &[]));
+            }
+            bytes.extend_from_slice(&frame(MAGIC_MAINNET, VERACK_COMMAND, &[]));
+            assert_eq!(decoder.decode(&mut bytes).unwrap(), Some(Message::Verack));
+        }
+    }
+
+    #[test]
+    fn accepts_bounded_two_thousand_header_response() {
+        let mut body = BytesMut::new();
+        VarInt::new(2_000).encode(&mut body).unwrap();
+        for _ in 0..2_000 {
+            body.put_slice(&[0; 140]);
+            VarInt::new(1_344).encode(&mut body).unwrap();
+            body.put_slice(&[0; 1_344]);
+            body.put_u8(0);
+        }
+        assert!(body.len() > 2 * 1024 * 1024);
+        let mut bytes = frame(MAGIC_MAINNET, HEADERS_COMMAND, &body);
+        match codec(MAGIC_MAINNET).decode(&mut bytes).unwrap() {
+            Some(Message::Headers(headers)) => assert_eq!(headers.headers.len(), 2_000),
+            other => panic!("expected headers, got {other:?}"),
+        }
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn crawler_ignores_unneeded_payload_parsers_but_still_checks_framing() {
+        let mut decoder = MessageCodec::crawler();
+        decoder.magic = MAGIC_MAINNET;
+        let mut bytes = BytesMut::new();
+        for command in [TX_COMMAND, BLOCK_COMMAND, REJECT_COMMAND] {
+            // An incomplete v5 transaction can panic in the legacy general Tx
+            // parser. Crawler mode never exposes that parser to unsolicited data.
+            bytes.extend_from_slice(&frame(MAGIC_MAINNET, command, &[5, 0, 0, 0x80]));
+        }
+        bytes.extend_from_slice(&frame(MAGIC_MAINNET, VERACK_COMMAND, &[]));
+        assert_eq!(decoder.decode(&mut bytes).unwrap(), Some(Message::Verack));
+
+        let mut bytes = frame(MAGIC_MAINNET, TX_COMMAND, &[5, 0, 0, 0x80]);
+        bytes[20] ^= 1;
+        assert!(decoder.decode(&mut bytes).is_err());
+    }
+
+    #[test]
+    fn crawler_supported_parsers_handle_short_malformed_bodies_without_panicking() {
+        for command in [
+            VERSION_COMMAND,
+            VERACK_COMMAND,
+            PING_COMMAND,
+            PONG_COMMAND,
+            ADDR_COMMAND,
+            GETADDR_COMMAND,
+            HEADERS_COMMAND,
+            GETHEADERS_COMMAND,
+            GETDATA_COMMAND,
+        ] {
+            for byte in [0, 0xff] {
+                for body_length in 0..100 {
+                    let mut decoder = MessageCodec::crawler();
+                    decoder.magic = MAGIC_MAINNET;
+                    let mut bytes = frame(MAGIC_MAINNET, command, &vec![byte; body_length]);
+                    let _ = decoder.decode(&mut bytes);
+                }
+            }
+        }
     }
 }

@@ -11,6 +11,10 @@ use ziggurat_zcash::protocol::payload::{ProtocolVersion, VarStr};
 /// The elapsed time before a connection should be regarded as inactive.
 pub const LAST_SEEN_CUTOFF: u64 = 10 * 60;
 pub const VERIFIED_WINDOW_SECS: u64 = 60 * 60;
+pub const CHAIN_PROOF_TIMEOUT_SECS: u64 = 30;
+pub const CHAIN_PROOF: &str = "zcash-mainnet-checkpoint-v1";
+pub const CHAIN_BLOCK_HASH: &str =
+    "00000000001cfe8c0d46d5f8a7f107546d56168fb5ab1cd66c8033390de10418";
 
 pub fn unix_ms() -> u64 {
     SystemTime::now()
@@ -39,6 +43,11 @@ pub struct KnownNode {
     pub verack_received: bool,
     pub last_verified: Option<Instant>,
     pub last_verified_at_ms: Option<u64>,
+    /// A proof is scoped to the current TCP session, never inferred from a user agent or port.
+    pub chain_proof_requested_at: Option<Instant>,
+    pub chain_proof_completed: bool,
+    pub last_chain_verified: Option<Instant>,
+    pub chain_verified_at_ms: Option<u64>,
     /// The time it took to complete a connection.
     pub handshake_time: Option<Duration>,
     /// The node's protocol version.
@@ -56,17 +65,75 @@ pub struct KnownNode {
 }
 
 impl KnownNode {
-    pub fn recently_verified(&self) -> bool {
-        self.last_verified
-            .is_some_and(|t| t.elapsed().as_secs() < VERIFIED_WINDOW_SECS)
+    /// Discard prior session evidence before attempting a new connection. A failed
+    /// or wrong-chain reconnect must not inherit an endpoint's old qualification.
+    pub fn begin_attempt(&mut self, now: Instant) {
+        self.last_attempt = Some(now);
+        self.version_received = false;
+        self.verack_received = false;
+        self.invalidate_chain_proof();
     }
 
-    pub fn record_verification(&mut self) {
-        if self.version_received && self.verack_received {
+    pub fn invalidate_chain_proof(&mut self) {
+        self.chain_proof_requested_at = None;
+        self.chain_proof_completed = false;
+        self.last_chain_verified = None;
+        self.chain_verified_at_ms = None;
+    }
+
+    pub fn recently_verified(&self) -> bool {
+        self.chain_proof_completed
+            && self
+                .last_verified
+                .is_some_and(|t| t.elapsed().as_secs() < VERIFIED_WINDOW_SECS)
+            && self
+                .last_chain_verified
+                .is_some_and(|t| t.elapsed().as_secs() < VERIFIED_WINDOW_SECS)
+    }
+
+    /// Record the actual version/verack time once, and request one chain proof.
+    /// Returns true only when this session has newly completed its handshake.
+    pub fn record_verification(&mut self) -> bool {
+        if self.version_received
+            && self.verack_received
+            && self.chain_proof_requested_at.is_none()
+            && !self.chain_proof_completed
+        {
             self.handshake_time = self.last_attempt.map(|t| t.elapsed());
-            self.last_verified = Some(Instant::now());
+            let now = Instant::now();
+            self.last_verified = Some(now);
             self.last_verified_at_ms = Some(unix_ms());
+            self.chain_proof_requested_at = Some(now);
+            return true;
         }
+        false
+    }
+
+    pub fn chain_proof_pending(&self) -> bool {
+        self.version_received
+            && self.verack_received
+            && self
+                .chain_proof_requested_at
+                .is_some_and(|t| t.elapsed().as_secs() < CHAIN_PROOF_TIMEOUT_SECS)
+            && !self.chain_proof_completed
+    }
+
+    pub fn chain_proof_timed_out(&self) -> bool {
+        self.chain_proof_requested_at.is_some_and(|t| {
+            !self.chain_proof_completed && t.elapsed().as_secs() >= CHAIN_PROOF_TIMEOUT_SECS
+        })
+    }
+
+    /// Called only after the requested header's hash and parent were checked.
+    /// An unsolicited, duplicate, or late response cannot extend freshness.
+    pub fn record_chain_verification(&mut self) -> bool {
+        if !self.chain_proof_pending() {
+            return false;
+        }
+        self.last_chain_verified = Some(Instant::now());
+        self.chain_verified_at_ms = Some(unix_ms());
+        self.chain_proof_completed = true;
+        true
     }
 }
 

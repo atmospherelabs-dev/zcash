@@ -182,6 +182,30 @@ impl Message {
         Ok(())
     }
 
+    /// Whether the message body has a supported parser.
+    pub(crate) fn supports_command(command: [u8; COMMAND_LEN]) -> bool {
+        matches!(
+            command,
+            VERSION_COMMAND
+                | VERACK_COMMAND
+                | PING_COMMAND
+                | PONG_COMMAND
+                | GETADDR_COMMAND
+                | ADDR_COMMAND
+                | GETHEADERS_COMMAND
+                | HEADERS_COMMAND
+                | GETBLOCKS_COMMAND
+                | BLOCK_COMMAND
+                | GETDATA_COMMAND
+                | INV_COMMAND
+                | NOTFOUND_COMMAND
+                | MEMPOOL_COMMAND
+                | TX_COMMAND
+                | REJECT_COMMAND
+                | ALERT_COMMAND
+        )
+    }
+
     /// Decodes the bytes into a message.
     pub fn decode<B: Buf>(command: [u8; 12], bytes: &mut B) -> io::Result<Self> {
         let message = match command {
@@ -214,6 +238,13 @@ impl Message {
             }
         };
 
+        if bytes.has_remaining() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing bytes in message body",
+            ));
+        }
+
         Ok(message)
     }
 }
@@ -245,7 +276,7 @@ impl std::fmt::Display for Message {
     }
 }
 
-fn checksum(bytes: &[u8]) -> u32 {
+pub(crate) fn checksum(bytes: &[u8]) -> u32 {
     let sha2 = Sha256::digest(bytes);
     let sha2d = Sha256::digest(sha2);
 

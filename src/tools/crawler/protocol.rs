@@ -16,13 +16,16 @@ use tracing::*;
 use ziggurat_zcash::{
     protocol::{
         message::Message,
-        payload::{block::Headers, Addr, Version},
+        payload::{
+            block::{Headers, LocatorHashes},
+            Addr, Hash, Version,
+        },
     },
     tools::synthetic_node::MessageCodec,
 };
 
 use super::network::KnownNetwork;
-use crate::network::ConnectionState;
+use crate::network::{ConnectionState, CHAIN_BLOCK_HASH};
 
 pub const NUM_CONN_ATTEMPTS_PERIODIC: usize = 500;
 pub const MAX_CONCURRENT_CONNECTIONS: u16 = 1200;
@@ -73,9 +76,7 @@ impl Crawler {
         let timestamp = Instant::now();
 
         if let Some(node) = self.known_network.nodes.write().get_mut(&addr) {
-            node.last_attempt = Some(timestamp);
-            node.version_received = false;
-            node.verack_received = false;
+            node.begin_attempt(timestamp);
         }
         let connect = async {
             if let Some(proxy) = self.socks5_proxy {
@@ -124,6 +125,19 @@ impl Crawler {
         result
     }
 
+    /// Ask for the pinned Zcash mainnet height 3,520,000 header. Both zcashd
+    /// and Zebra serve headers independently of block pruning; empty locator
+    /// semantics differ, so use its exact parent locator and checkpoint stop.
+    /// The post-fork checkpoint prevents shared-history forks from qualifying.
+    async fn request_chain_proof(&self, source: SocketAddr) -> io::Result<()> {
+        let request = Message::GetHeaders(LocatorHashes::new(
+            vec![checkpoint_parent_hash()],
+            expected_chain_block_hash(),
+        ));
+        let _ = self.unicast(source, request)?.await;
+        Ok(())
+    }
+
     /// Checks to see if crawler should connect to the given address.
     pub fn should_connect(&self, addr: SocketAddr) -> bool {
         if self.known_network.nodes().get(&addr).is_some() {
@@ -146,6 +160,30 @@ impl Crawler {
     }
 }
 
+/// Hash literals use display order; P2P hashes are serialized little endian.
+fn display_hash(hash: &str) -> Hash {
+    let mut bytes: [u8; 32] = hex::decode(hash)
+        .expect("valid pinned hash")
+        .try_into()
+        .unwrap();
+    bytes.reverse();
+    Hash::new(bytes)
+}
+
+fn checkpoint_parent_hash() -> Hash {
+    display_hash("00000000004cdd2c00f60266d185a2e0992ae8ab0a23d1896982bcf35bb720d6")
+}
+
+fn expected_chain_block_hash() -> Hash {
+    display_hash(CHAIN_BLOCK_HASH)
+}
+
+fn matches_chain_proof(headers: &Headers) -> bool {
+    matches!(headers.headers.as_slice(), [header]
+        if header.prev_block == checkpoint_parent_hash()
+            && header.double_sha256().ok() == Some(expected_chain_block_hash()))
+}
+
 #[async_trait::async_trait]
 impl Handshake for Crawler {
     // Set handshake timeout to 300ms
@@ -154,7 +192,7 @@ impl Handshake for Crawler {
     async fn perform_handshake(&self, mut conn: Connection) -> io::Result<Connection> {
         let conn_addr = conn.addr();
         let own_listening_addr: SocketAddr = ([127, 0, 0, 1], 0).into();
-        let mut framed_stream = Framed::new(self.borrow_stream(&mut conn), MessageCodec::default());
+        let mut framed_stream = Framed::new(self.borrow_stream(&mut conn), MessageCodec::crawler());
 
         let own_version = Message::Version(Version::new(conn_addr, own_listening_addr));
         framed_stream.send(own_version).await?;
@@ -173,12 +211,23 @@ impl Reading for Crawler {
     type Codec = MessageCodec;
 
     fn codec(&self, _addr: SocketAddr, _side: ConnectionSide) -> Self::Codec {
-        Default::default()
+        MessageCodec::crawler()
     }
 
     async fn process_message(&self, source: SocketAddr, message: Self::Message) -> io::Result<()> {
         match message {
             Message::Addr(addr) => {
+                // Unqualified peers cannot seed the crawl graph or cause an early
+                // disconnect before their chain challenge has completed.
+                if !self
+                    .known_network
+                    .nodes
+                    .read()
+                    .get(&source)
+                    .is_some_and(|node| node.chain_proof_completed)
+                {
+                    return Ok(());
+                }
                 let len = addr.addrs.len();
                 info!(parent: self.node().span(), "got {} address(es) from {}", len, source);
 
@@ -215,34 +264,80 @@ impl Reading for Crawler {
                 let _ = self.unicast(source, Message::NotFound(inv.clone()))?.await;
             }
             Message::Verack => {
-                if let Some(node) = self.known_network.nodes.write().get_mut(&source) {
-                    node.verack_received = true;
-                    node.record_verification();
+                let request_proof =
+                    if let Some(node) = self.known_network.nodes.write().get_mut(&source) {
+                        if node.verack_received {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "duplicate verack",
+                            ));
+                        }
+                        node.verack_received = true;
+                        node.record_verification()
+                    } else {
+                        false
+                    };
+                if request_proof {
+                    self.request_chain_proof(source).await?;
                 }
             }
             Message::Version(ver) => {
-                // Update source node with information from version.
-                if let Some(known_node) = self.known_network.nodes.write().get_mut(&source) {
-                    known_node.protocol_version = Some(ver.version);
-                    known_node.user_agent = Some(ver.user_agent);
-                    known_node.services = Some(ver.services);
-                    known_node.start_height = Some(ver.start_height);
-                    known_node.version_received = true;
-                    known_node.record_verification();
-                }
-
+                let request_proof =
+                    if let Some(node) = self.known_network.nodes.write().get_mut(&source) {
+                        if node.version_received {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "duplicate version",
+                            ));
+                        }
+                        node.protocol_version = Some(ver.version);
+                        node.user_agent = Some(ver.user_agent);
+                        node.services = Some(ver.services);
+                        node.start_height = Some(ver.start_height);
+                        node.version_received = true;
+                        node.record_verification()
+                    } else {
+                        false
+                    };
                 let _ = self.unicast(source, Message::Verack)?.await;
-
-                // Send GetAddr as soon as we get version message from the peer.
-                // In fact, this part should be done during the handshake but it would increase
-                // handshake time and there are some nodes that do not send version message
-                // quickly (we know that zebra can delay sending version message for over 30 seconds).
-                // Sending GetAddr before receiving the version results in dropping this message by
-                // the remote peer, so we're stuck waiting for a reply that will never come that's why we
-                // need to wait for the remote version message response.
-                // Extra background: Sending GetAddr message was moved to this place,
-                // and it's not sent anymore directly from the main module.
-                let _ = self.unicast(source, Message::GetAddr)?.await;
+                if request_proof {
+                    self.request_chain_proof(source).await?;
+                }
+            }
+            Message::Headers(headers) => {
+                let pending = self
+                    .known_network
+                    .nodes
+                    .read()
+                    .get(&source)
+                    .is_some_and(|node| node.chain_proof_pending());
+                if !pending {
+                    // Ordinary unsolicited header announcements are not evidence
+                    // of a fresh response to this session's challenge.
+                    return Ok(());
+                }
+                if !matches_chain_proof(&headers) {
+                    if let Some(node) = self.known_network.nodes.write().get_mut(&source) {
+                        node.invalidate_chain_proof();
+                        node.state = ConnectionState::Disconnected;
+                    }
+                    // pea2pea logs process_message errors without closing the socket,
+                    // so a failed proof needs an explicit disconnect here.
+                    self.node().disconnect(source).await;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "peer did not supply the requested Zcash mainnet header",
+                    ));
+                }
+                let verified = self
+                    .known_network
+                    .nodes
+                    .write()
+                    .get_mut(&source)
+                    .is_some_and(|node| node.record_chain_verification());
+                if verified {
+                    let _ = self.unicast(source, Message::GetAddr)?.await;
+                }
             }
             _ => {}
         }
@@ -256,7 +351,7 @@ impl Writing for Crawler {
     type Codec = MessageCodec;
 
     fn codec(&self, _addr: SocketAddr, _side: ConnectionSide) -> Self::Codec {
-        Default::default()
+        MessageCodec::crawler()
     }
 }
 
@@ -325,7 +420,7 @@ mod repair_tests {
     }
 
     #[tokio::test]
-    async fn empty_graph_summary_advances_and_only_recent_protocol_handshakes_count() {
+    async fn empty_graph_summary_advances_and_only_recent_chain_proofs_count() {
         let crawler = Crawler::new().await;
         let good: SocketAddr = "192.0.2.1:8233".parse().unwrap();
         let old: SocketAddr = "192.0.2.2:8233".parse().unwrap();
@@ -336,6 +431,7 @@ mod repair_tests {
             ..Default::default()
         };
         verified.record_verification();
+        verified.record_chain_verification();
         let old_node = KnownNode {
             last_verified: Some(Instant::now() - Duration::from_secs(3601)),
             ..Default::default()
@@ -370,7 +466,200 @@ mod repair_tests {
         node.record_verification();
         assert!(!node.recently_verified());
         node.verack_received = true;
-        node.record_verification();
+        assert!(node.record_verification());
+        assert!(!node.recently_verified());
+        assert!(node.record_chain_verification());
         assert!(node.recently_verified());
+    }
+}
+
+#[cfg(test)]
+mod chain_proof_tests {
+    use super::*;
+    use crate::{
+        metrics::NetworkMetrics,
+        network::{KnownNode, CHAIN_PROOF_TIMEOUT_SECS},
+    };
+    use futures_util::StreamExt;
+    use tokio::net::TcpListener;
+    use ziggurat_zcash::protocol::payload::{
+        block::{Block, Header},
+        codec::Codec,
+    };
+
+    fn expected_header() -> Header {
+        let bytes =
+            hex::decode(include_str!("fixtures/mainnet-checkpoint-3520000-header.hex").trim())
+                .unwrap();
+        Header::decode(&mut &bytes[..]).unwrap()
+    }
+
+    fn pending_node() -> KnownNode {
+        let mut node = KnownNode {
+            last_attempt: Some(Instant::now()),
+            version_received: true,
+            verack_received: true,
+            ..Default::default()
+        };
+        assert!(node.record_verification());
+        node
+    }
+
+    #[test]
+    fn pinned_header_matches_zcash_mainnet_and_rejects_another_chain() {
+        let header = expected_header();
+        assert_eq!(header.double_sha256().unwrap(), expected_chain_block_hash());
+        assert_eq!(header.prev_block, checkpoint_parent_hash());
+        assert!(matches_chain_proof(&Headers::new(vec![header.clone()])));
+        // This is a real Zcash testnet header, transported in the same framing
+        // as mainnet by the mock below. Network magic alone must never qualify it.
+        assert!(!matches_chain_proof(&Headers::new(vec![
+            Block::testnet_1().header
+        ])));
+        // A real mainnet block from before a known fork is also insufficient.
+        let historical_bytes =
+            hex::decode(include_str!("fixtures/mainnet-block1-header.hex").trim()).unwrap();
+        let historical_header = Header::decode(&mut &historical_bytes[..]).unwrap();
+        assert!(!matches_chain_proof(&Headers::new(vec![historical_header])));
+        assert!(!matches_chain_proof(&Headers::empty()));
+        assert!(!matches_chain_proof(&Headers::new(vec![
+            header.clone(),
+            header
+        ])));
+    }
+
+    #[test]
+    fn proof_is_same_session_once_only_and_expires() {
+        let mut node = KnownNode::default();
+        assert!(!node.record_chain_verification());
+        node = pending_node();
+        assert!(!node.recently_verified());
+        assert!(node.record_chain_verification());
+        assert!(node.recently_verified());
+        let proof_at = node.chain_verified_at_ms;
+        let handshake_at = node.last_verified_at_ms;
+        assert!(proof_at >= handshake_at);
+        assert!(!node.record_chain_verification());
+        assert!(!node.record_verification());
+        assert_eq!(node.chain_verified_at_ms, proof_at);
+        assert_eq!(node.last_verified_at_ms, handshake_at);
+        node.begin_attempt(Instant::now());
+        assert!(!node.recently_verified());
+        assert!(!node.record_chain_verification());
+        assert_eq!(node.chain_verified_at_ms, None);
+        node = pending_node();
+        node.chain_proof_requested_at =
+            Some(Instant::now() - Duration::from_secs(CHAIN_PROOF_TIMEOUT_SECS));
+        assert!(node.chain_proof_timed_out());
+        assert!(!node.record_chain_verification());
+        assert!(!node.recently_verified());
+    }
+
+    #[tokio::test]
+    async fn unverified_addr_does_not_seed_the_graph_or_disconnect() {
+        let crawler = Crawler::new().await;
+        let source = "192.0.2.1:16125".parse().unwrap();
+        crawler
+            .known_network
+            .nodes
+            .write()
+            .insert(source, pending_node());
+        crawler
+            .process_message(source, Message::Addr(Addr::empty()))
+            .await
+            .unwrap();
+        assert_eq!(crawler.known_network.num_connections(), 0);
+        assert_eq!(crawler.known_network.num_nodes(), 1);
+        assert!(!crawler.known_network.nodes.read()[&source].recently_verified());
+        crawler.node().shut_down().await;
+    }
+
+    async fn mock_peer(proof: Headers, expect_qualified: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let crawler = Crawler::new().await;
+        crawler.enable_handshake().await;
+        crawler.enable_reading().await;
+        crawler.enable_writing().await;
+        crawler
+            .known_network
+            .nodes
+            .write()
+            .insert(peer_addr, KnownNode::default());
+        let server = tokio::spawn(async move {
+            let (stream, client_addr) = listener.accept().await.unwrap();
+            let mut framed = Framed::new(stream, MessageCodec::crawler());
+            assert!(matches!(
+                framed.next().await.unwrap().unwrap(),
+                Message::Version(_)
+            ));
+            let mut version = Version::new(client_addr, peer_addr);
+            // Clone software names and non-default ports are deliberately not trusted.
+            version.user_agent.0 = "/MagicBean:9.1.0/".to_owned();
+            version.start_height = 0;
+            framed.send(Message::Version(version)).await.unwrap();
+            framed.send(Message::Verack).await.unwrap();
+            assert_eq!(framed.next().await.unwrap().unwrap(), Message::Verack);
+            let challenge = framed.next().await.unwrap().unwrap();
+            assert_eq!(
+                challenge,
+                Message::GetHeaders(LocatorHashes::new(
+                    vec![checkpoint_parent_hash()],
+                    expected_chain_block_hash()
+                ))
+            );
+            framed.send(Message::Headers(proof)).await.unwrap();
+            if expect_qualified {
+                assert_eq!(framed.next().await.unwrap().unwrap(), Message::GetAddr);
+            } else {
+                // The peer must not get address-discovery privileges on a wrong chain.
+                assert!(!matches!(framed.next().await, Some(Ok(Message::GetAddr))));
+            }
+        });
+        crawler.connect(peer_addr).await.unwrap();
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let summary = NetworkMetrics::default().request_summary(&crawler);
+        assert_eq!(
+            summary.summary.num_good_nodes,
+            usize::from(expect_qualified)
+        );
+        assert_eq!(summary.all_node_reachable, vec![expect_qualified]);
+        if expect_qualified {
+            let info = &summary.node_info[0];
+            assert_eq!(info.chain_block_hash, CHAIN_BLOCK_HASH);
+            assert_eq!(info.chain_proof, crate::network::CHAIN_PROOF);
+            assert!(info.chain_verified_at_ms >= info.last_verified_at_ms);
+            assert_eq!(summary.summary.protocol_versions.values().sum::<usize>(), 1);
+            let before = crawler.known_network.nodes.read()[&peer_addr].chain_verified_at_ms;
+            crawler
+                .process_message(
+                    peer_addr,
+                    Message::Headers(Headers::new(vec![expected_header()])),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                crawler.known_network.nodes.read()[&peer_addr].chain_verified_at_ms,
+                before
+            );
+        } else {
+            assert!(summary.node_info.is_empty());
+            assert!(summary.summary.protocol_versions.is_empty());
+            assert!(summary.summary.user_agents.is_empty());
+        }
+        crawler.node().shut_down().await;
+    }
+
+    #[tokio::test]
+    async fn shared_magic_wrong_chain_never_qualifies_or_gets_discovery() {
+        mock_peer(Headers::new(vec![Block::testnet_1().header]), false).await;
+    }
+
+    #[tokio::test]
+    async fn actual_mainnet_header_qualifies_independent_of_agent_port_and_height() {
+        mock_peer(Headers::new(vec![expected_header()]), true).await;
     }
 }

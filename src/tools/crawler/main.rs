@@ -193,6 +193,9 @@ async fn main() {
                 .into_iter()
                 .filter(|(_, node)| {
                     if node.state == ConnectionState::Connected {
+                        if node.chain_proof_timed_out() {
+                            return true;
+                        }
                         if let Some(i) = node.last_connected {
                             i.elapsed().as_secs() >= MAX_WAIT_FOR_ADDR_SECS
                         } else {
@@ -203,7 +206,7 @@ async fn main() {
                     }
                 })
             {
-                warn!(parent: crawler.node().span(), "disconnecting from node {} because it didn't send us proper addr message", addr);
+                warn!(parent: crawler.node().span(), "disconnecting from node {} because its chain proof or address response timed out", addr);
                 crawler.node().disconnect(addr).await;
                 crawler
                     .known_network
@@ -227,8 +230,8 @@ async fn main() {
                 if crawler.should_connect(addr) {
                     let crawler_clone = crawler.clone();
                     attempts.spawn(async move {
-                        // Once the Version message is received in the process_message function,
-                        // GetAddr will be requested from the peer
+                        // Request addresses only after the same-session handshake
+                        // and pinned Zcash mainnet header challenge both succeed.
                         let _ = crawler_clone.connect(addr).await;
                     });
                 }

@@ -1,24 +1,24 @@
 use std::{collections::HashMap, net::SocketAddr};
 
-use regex::Regex;
 use serde::Serialize;
 use spectre::{edge::Edge, graph::Graph};
 use ziggurat_core_crawler::summary::{NetworkSummary, NetworkType};
 
 use crate::{
-    network::{unix_ms, KnownNode, LAST_SEEN_CUTOFF},
+    network::{unix_ms, KnownNode, CHAIN_BLOCK_HASH, CHAIN_PROOF, LAST_SEEN_CUTOFF},
     Crawler,
 };
 
-const MIN_BLOCK_HEIGHT: i32 = 2_000_000;
 pub const ZCASH_P2P_DEFAULT_MAINNET_PORT: u16 = 8233;
-pub const ZCASH_P2P_DEFAULT_TESTNET_PORT: u16 = 18233;
 
 /// Per-node info exposed in the extended summary for the cruncher.
 #[derive(Debug, Clone, Serialize)]
 pub struct NodeInfo {
     pub addr: String,
     pub last_verified_at_ms: Option<u64>,
+    pub chain_verified_at_ms: Option<u64>,
+    pub chain_block_hash: &'static str,
+    pub chain_proof: &'static str,
     pub user_agent: Option<String>,
     pub protocol_version: Option<u32>,
     pub start_height: Option<i32>,
@@ -29,7 +29,7 @@ pub struct NodeInfo {
 /// Extended summary that includes per-node metadata alongside the standard NetworkSummary.
 ///
 /// The standard `summary` (node_addrs / nodes_indices) is filtered to *good*
-/// (reachable, handshake-completed) nodes only. The `all_*` fields below expose
+/// (reachable, handshake- and chain-verified) nodes only. The `all_*` fields below expose
 /// the FULL known-network graph — every address the crawler has heard about via
 /// gossip, including nodes it could not reach — so downstream consumers can render
 /// the reachable core plus the wider known-address space ("off"/unreachable nodes).
@@ -43,7 +43,7 @@ pub struct ExtendedSummary {
     pub all_node_addrs: Vec<String>,
     /// Adjacency list over `all_node_addrs` (indices refer to positions in that vec).
     pub all_nodes_indices: Vec<Vec<usize>>,
-    /// Parallel to `all_node_addrs`: true if the node completed a handshake (reachable).
+    /// Parallel to `all_node_addrs`: true if a recent same-session handshake and Zcash chain proof succeeded.
     pub all_node_reachable: Vec<bool>,
 }
 
@@ -78,6 +78,9 @@ impl NetworkMetrics {
                 NodeInfo {
                     addr: addr.to_string(),
                     last_verified_at_ms: known.and_then(|n| n.last_verified_at_ms),
+                    chain_verified_at_ms: known.and_then(|n| n.chain_verified_at_ms),
+                    chain_block_hash: CHAIN_BLOCK_HASH,
+                    chain_proof: CHAIN_PROOF,
                     user_agent: known.and_then(|n| n.user_agent.as_ref().map(|v| v.0.clone())),
                     protocol_version: known.and_then(|n| n.protocol_version.map(|v| v.0)),
                     start_height: known.and_then(|n| n.start_height),
@@ -111,64 +114,10 @@ impl NetworkMetrics {
     }
 }
 
-// Recognize network types with fixes for current mainnet:
-// - MagicBean major version 6+ is zcashd (NOT Flux — Flux uses different identifiers now)
-// - Zakura nodes are explicitly recognized
-// - Zebra regex updated for multi-digit versions (e.g. Zebra:6.3.0)
-fn recognize_network_types(
-    nodes: &HashMap<SocketAddr, KnownNode>,
-    good_nodes: &Vec<SocketAddr>,
-) -> Vec<NetworkType> {
-    let num_good_nodes = good_nodes.len();
-    let mut node_network_types = Vec::with_capacity(num_good_nodes);
-
-    let zcash_regex = Regex::new(r"^/MagicBean:(\d+)\.(\d+)\.(\d+)[^/]*/$").unwrap();
-    let zebra_regex = Regex::new(r"^/Zebra:(\d+)\.(\d+)\.(\d+)").unwrap();
-    let zakura_regex = Regex::new(r"^/Zakura:(\d+)\.(\d+)\.(\d+)").unwrap();
-
-    for node in good_nodes {
-        let mut agent_matches = false;
-
-        let port_matches = node.port() == ZCASH_P2P_DEFAULT_MAINNET_PORT
-            || node.port() == ZCASH_P2P_DEFAULT_TESTNET_PORT;
-
-        let agent = if let Some(agent) = &nodes[node].user_agent {
-            agent.0.clone()
-        } else {
-            "".to_string()
-        };
-
-        // Zakura (Zcash implementation by Shielded Labs)
-        if zakura_regex.is_match(&agent) {
-            agent_matches = true;
-        }
-
-        // Zebra (Zcash Foundation Rust implementation)
-        if zebra_regex.is_match(&agent) {
-            agent_matches = true;
-        }
-
-        // zcashd / MagicBean — all versions are valid Zcash nodes
-        // (Flux no longer uses this identifier pattern on mainnet)
-        if zcash_regex.is_match(&agent) {
-            agent_matches = true;
-        }
-
-        // Check block height — mandatory for any Zcash node
-        let height = nodes[node].start_height.unwrap_or(0);
-        if height < MIN_BLOCK_HEIGHT {
-            node_network_types.push(NetworkType::Unknown);
-            continue;
-        }
-
-        if port_matches || agent_matches {
-            node_network_types.push(NetworkType::Zcash);
-        } else {
-            node_network_types.push(NetworkType::Unknown);
-        }
-    }
-
-    node_network_types
+// Every good node has answered the pinned Zcash mainnet chain challenge.
+// Ports, software names, and advertised heights are descriptive, not identity.
+fn recognize_network_types(good_nodes: &[SocketAddr]) -> Vec<NetworkType> {
+    vec![NetworkType::Zcash; good_nodes.len()]
 }
 
 /// Constructs a new NetworkSummary from given nodes.
@@ -195,7 +144,8 @@ pub fn new_network_summary(
     let mut protocol_versions = HashMap::with_capacity(num_known_nodes);
     let mut user_agents = HashMap::with_capacity(num_known_nodes);
 
-    for (_, node) in nodes.iter() {
+    for addr in &good_nodes {
+        let node = &nodes[addr];
         if node.protocol_version.is_some() {
             protocol_versions
                 .entry(node.protocol_version.unwrap().0)
@@ -208,7 +158,7 @@ pub fn new_network_summary(
         }
     }
 
-    let node_network_types = recognize_network_types(nodes, &good_nodes);
+    let node_network_types = recognize_network_types(&good_nodes);
 
     let num_versions = protocol_versions.values().sum();
     let nodes_indices = graph.get_filtered_adjacency_indices(&good_nodes);
