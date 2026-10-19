@@ -30,7 +30,7 @@ use crate::{
             constants::{HEADER_LEN, MAGIC, MAGIC_LEN},
             Message, MessageHeader,
         },
-        payload::{codec::Codec, Nonce, Version},
+        payload::{codec::Codec, Nonce, VarInt, Version},
     },
     tools::message_filter::{Filter, MessageFilter},
 };
@@ -483,6 +483,18 @@ impl Pea2Pea for InnerNode {
 const MAX_FRAME_BODY_LENGTH: usize = 4 * 1024 * 1024;
 /// Bound work spent ignoring extension messages before any useful response.
 const MAX_CONSECUTIVE_UNKNOWN_MESSAGES: usize = 64;
+// These crawler limits bound each unqualified connection before the advertised
+// body is buffered. General synthetic-node parsing keeps the larger frame limit.
+const MAX_CRAWLER_USER_AGENT_LENGTH: usize = 256;
+const MAX_CRAWLER_VERSION_BODY_LENGTH: usize = 80 + 3 + MAX_CRAWLER_USER_AGENT_LENGTH + 5;
+const MAX_CRAWLER_ADDR_COUNT: usize = 1_000;
+const CRAWLER_ADDR_LENGTH: usize = 30;
+const MAX_CRAWLER_ADDR_BODY_LENGTH: usize = 3 + MAX_CRAWLER_ADDR_COUNT * CRAWLER_ADDR_LENGTH;
+const CRAWLER_HEADER_LENGTH: usize = 140 + 3 + 1_344 + 1;
+const MAX_CRAWLER_HEADERS_BODY_LENGTH: usize = 1 + CRAWLER_HEADER_LENGTH;
+const MAX_CRAWLER_LOCATOR_COUNT: usize = 101;
+const MAX_CRAWLER_LOCATORS_BODY_LENGTH: usize = 4 + 1 + MAX_CRAWLER_LOCATOR_COUNT * 32 + 32;
+const MAX_CRAWLER_IGNORED_BODY_LENGTH: usize = 32 * 1024;
 
 pub struct MessageCodec {
     magic: [u8; MAGIC_LEN],
@@ -525,11 +537,94 @@ impl MessageCodec {
                     | ADDR_COMMAND
                     | HEADERS_COMMAND
                     | GETHEADERS_COMMAND
-                    | GETDATA_COMMAND
             )
         } else {
             Message::supports_command(command)
         }
+    }
+
+    fn max_body_length(&self, command: [u8; 12]) -> usize {
+        use crate::protocol::message::constants::*;
+
+        if !self.crawler_only {
+            return MAX_FRAME_BODY_LENGTH;
+        }
+        match command {
+            VERSION_COMMAND => MAX_CRAWLER_VERSION_BODY_LENGTH,
+            VERACK_COMMAND | GETADDR_COMMAND => 0,
+            PING_COMMAND | PONG_COMMAND => 8,
+            ADDR_COMMAND => MAX_CRAWLER_ADDR_BODY_LENGTH,
+            HEADERS_COMMAND => MAX_CRAWLER_HEADERS_BODY_LENGTH,
+            GETHEADERS_COMMAND => MAX_CRAWLER_LOCATORS_BODY_LENGTH,
+            _ => MAX_CRAWLER_IGNORED_BODY_LENGTH,
+        }
+    }
+
+    /// Check all variable counts against the crawler's protocol needs and the
+    /// actual encoded bytes before a generic Vec/String parser can allocate.
+    fn validate_crawler_body(command: [u8; 12], body: &[u8]) -> io::Result<()> {
+        use crate::protocol::message::constants::*;
+
+        let bad_length = || Error::new(ErrorKind::InvalidData, "invalid crawler payload length");
+        match command {
+            VERSION_COMMAND => {
+                let mut variable = body.get(80..).ok_or_else(bad_length)?;
+                let user_agent_length =
+                    Self::read_bounded_count(&mut variable, MAX_CRAWLER_USER_AGENT_LENGTH)?;
+                if variable.len() != user_agent_length + 5 {
+                    return Err(bad_length());
+                }
+            }
+            ADDR_COMMAND => {
+                let mut addresses = body;
+                let count = Self::read_bounded_count(&mut addresses, MAX_CRAWLER_ADDR_COUNT)?;
+                if addresses.len() != count * CRAWLER_ADDR_LENGTH {
+                    return Err(bad_length());
+                }
+            }
+            HEADERS_COMMAND => {
+                let mut headers = body;
+                // The pinned proof asks for exactly one header. Empty replies are
+                // parsed so qualification can reject them; larger replies fail here.
+                let count = Self::read_bounded_count(&mut headers, 1)?;
+                if headers.len() != count * CRAWLER_HEADER_LENGTH {
+                    return Err(bad_length());
+                }
+                if count == 1 {
+                    let mut solution = &headers[140..];
+                    if Self::read_bounded_count(&mut solution, 1_344)? != 1_344 {
+                        return Err(bad_length());
+                    }
+                }
+            }
+            GETHEADERS_COMMAND => {
+                let mut locators = body.get(4..).ok_or_else(bad_length)?;
+                let count = Self::read_bounded_count(&mut locators, MAX_CRAWLER_LOCATOR_COUNT)?;
+                if locators.len() != count * 32 + 32 {
+                    return Err(bad_length());
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
+    fn read_bounded_count(bytes: &mut &[u8], maximum: usize) -> io::Result<usize> {
+        let original_length = bytes.len();
+        let count = *VarInt::decode(bytes)?;
+        let encoded_length = original_length - bytes.len();
+        let canonical_length = match count {
+            0..=252 => 1,
+            253..=65_535 => 3,
+            _ => 5,
+        };
+        if count > maximum || encoded_length != canonical_length {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "invalid crawler payload count",
+            ));
+        }
+        Ok(count)
     }
 }
 
@@ -552,7 +647,7 @@ impl Decoder for MessageCodec {
                     "wrong network message magic",
                 ));
             }
-            if header.body_length as usize > MAX_FRAME_BODY_LENGTH {
+            if header.body_length as usize > self.max_body_length(header.command) {
                 return Err(Error::new(
                     ErrorKind::InvalidData,
                     "message body exceeds size limit",
@@ -586,6 +681,9 @@ impl Decoder for MessageCodec {
                 continue;
             }
 
+            if self.crawler_only {
+                Self::validate_crawler_body(header.command, &frame)?;
+            }
             let message = Message::decode(header.command, &mut frame)?;
             self.consecutive_unknown_messages = 0;
             return Ok(Some(message));
@@ -814,13 +912,10 @@ impl Disconnect for InnerNode {
 #[cfg(test)]
 mod codec_tests {
     use super::*;
-    use crate::protocol::{
-        message::constants::{
-            ADDR_COMMAND, BLOCK_COMMAND, COMMAND_LEN, GETADDR_COMMAND, GETDATA_COMMAND,
-            GETHEADERS_COMMAND, HEADERS_COMMAND, MAGIC_MAINNET, MAGIC_TESTNET, PING_COMMAND,
-            PONG_COMMAND, REJECT_COMMAND, TX_COMMAND, VERACK_COMMAND, VERSION_COMMAND,
-        },
-        payload::VarInt,
+    use crate::protocol::message::constants::{
+        ADDR_COMMAND, BLOCK_COMMAND, COMMAND_LEN, GETADDR_COMMAND, GETDATA_COMMAND,
+        GETHEADERS_COMMAND, HEADERS_COMMAND, MAGIC_MAINNET, MAGIC_TESTNET, PING_COMMAND,
+        PONG_COMMAND, REJECT_COMMAND, TX_COMMAND, VERACK_COMMAND, VERSION_COMMAND,
     };
 
     fn codec(magic: [u8; MAGIC_LEN]) -> MessageCodec {
@@ -991,7 +1086,7 @@ mod codec_tests {
         let mut decoder = MessageCodec::crawler();
         decoder.magic = MAGIC_MAINNET;
         let mut bytes = BytesMut::new();
-        for command in [TX_COMMAND, BLOCK_COMMAND, REJECT_COMMAND] {
+        for command in [TX_COMMAND, BLOCK_COMMAND, REJECT_COMMAND, GETDATA_COMMAND] {
             // An incomplete v5 transaction can panic in the legacy general Tx
             // parser. Crawler mode never exposes that parser to unsolicited data.
             bytes.extend_from_slice(&frame(MAGIC_MAINNET, command, &[5, 0, 0, 0x80]));
@@ -1026,5 +1121,136 @@ mod codec_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn crawler_rejects_oversized_announced_bodies_before_buffering() {
+        for (command, maximum) in [
+            (VERSION_COMMAND, MAX_CRAWLER_VERSION_BODY_LENGTH),
+            (VERACK_COMMAND, 0),
+            (PING_COMMAND, 8),
+            (ADDR_COMMAND, MAX_CRAWLER_ADDR_BODY_LENGTH),
+            (HEADERS_COMMAND, MAX_CRAWLER_HEADERS_BODY_LENGTH),
+            (GETHEADERS_COMMAND, MAX_CRAWLER_LOCATORS_BODY_LENGTH),
+            (GETDATA_COMMAND, MAX_CRAWLER_IGNORED_BODY_LENGTH),
+            (*b"sendheaders\0", MAX_CRAWLER_IGNORED_BODY_LENGTH),
+        ] {
+            let mut bytes = frame(MAGIC_MAINNET, command, &[]);
+            bytes[16..20].copy_from_slice(&((maximum + 1) as u32).to_le_bytes());
+            let mut decoder = MessageCodec::crawler();
+            decoder.magic = MAGIC_MAINNET;
+            let error = decoder.decode(&mut bytes).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "message body exceeds size limit");
+            assert_eq!(bytes.len(), HEADER_LEN);
+        }
+    }
+
+    #[test]
+    fn crawler_checks_counts_without_invoking_allocating_payload_parsers() {
+        for (command, prefix_length, count) in [
+            (VERSION_COMMAND, 80, MAX_CRAWLER_USER_AGENT_LENGTH + 1),
+            (ADDR_COMMAND, 0, MAX_CRAWLER_ADDR_COUNT + 1),
+            (HEADERS_COMMAND, 0, 2),
+            (GETHEADERS_COMMAND, 4, MAX_CRAWLER_LOCATOR_COUNT + 1),
+            (VERSION_COMMAND, 80, 1_000_000),
+            (ADDR_COMMAND, 0, 1_000_000),
+            (HEADERS_COMMAND, 0, 1_000_000),
+            (GETHEADERS_COMMAND, 4, 1_000_000),
+        ] {
+            let mut body = BytesMut::from(&vec![0; prefix_length][..]);
+            VarInt::new(count).encode(&mut body).unwrap();
+            // The validator only reads a fixed prefix and CompactSize value;
+            // it rejects before Message::decode can construct a Vec or String.
+            let error = MessageCodec::validate_crawler_body(command, &body).unwrap_err();
+            assert_eq!(error.to_string(), "invalid crawler payload count");
+            let mut bytes = frame(MAGIC_MAINNET, command, &body);
+            let mut decoder = MessageCodec::crawler();
+            decoder.magic = MAGIC_MAINNET;
+            assert_eq!(
+                decoder.decode(&mut bytes).unwrap_err().to_string(),
+                error.to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn crawler_rejects_impossible_lengths_and_noncanonical_counts_before_typed_decode() {
+        for (command, prefix_length, count) in [
+            (VERSION_COMMAND, 80, MAX_CRAWLER_USER_AGENT_LENGTH),
+            (ADDR_COMMAND, 0, MAX_CRAWLER_ADDR_COUNT),
+            (HEADERS_COMMAND, 0, 1),
+            (GETHEADERS_COMMAND, 4, MAX_CRAWLER_LOCATOR_COUNT),
+        ] {
+            let mut body = BytesMut::from(&vec![0; prefix_length][..]);
+            VarInt::new(count).encode(&mut body).unwrap();
+            assert_eq!(
+                MessageCodec::validate_crawler_body(command, &body)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid crawler payload length"
+            );
+        }
+        assert_eq!(
+            MessageCodec::validate_crawler_body(ADDR_COMMAND, &[0xfd, 0, 0])
+                .unwrap_err()
+                .to_string(),
+            "invalid crawler payload count"
+        );
+    }
+
+    #[test]
+    fn crawler_accepts_valid_payloads_at_each_allocation_limit() {
+        let mut version = BytesMut::from(&[0; 80][..]);
+        VarInt::new(MAX_CRAWLER_USER_AGENT_LENGTH)
+            .encode(&mut version)
+            .unwrap();
+        version.extend_from_slice(&[b'a'; MAX_CRAWLER_USER_AGENT_LENGTH]);
+        version.extend_from_slice(&[0; 5]);
+        assert_eq!(version.len(), MAX_CRAWLER_VERSION_BODY_LENGTH);
+
+        let mut addresses = BytesMut::new();
+        VarInt::new(MAX_CRAWLER_ADDR_COUNT)
+            .encode(&mut addresses)
+            .unwrap();
+        addresses.extend_from_slice(&vec![0; MAX_CRAWLER_ADDR_COUNT * CRAWLER_ADDR_LENGTH]);
+        assert_eq!(addresses.len(), MAX_CRAWLER_ADDR_BODY_LENGTH);
+
+        let mut locators = BytesMut::from(&[0; 4][..]);
+        VarInt::new(MAX_CRAWLER_LOCATOR_COUNT)
+            .encode(&mut locators)
+            .unwrap();
+        locators.extend_from_slice(&vec![0; MAX_CRAWLER_LOCATOR_COUNT * 32 + 32]);
+        assert_eq!(locators.len(), MAX_CRAWLER_LOCATORS_BODY_LENGTH);
+
+        for (command, body) in [
+            (VERSION_COMMAND, version),
+            (ADDR_COMMAND, addresses),
+            (GETHEADERS_COMMAND, locators),
+        ] {
+            let mut decoder = MessageCodec::crawler();
+            decoder.magic = MAGIC_MAINNET;
+            let mut bytes = frame(MAGIC_MAINNET, command, &body);
+            assert!(decoder.decode(&mut bytes).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn crawler_accepts_pinned_checkpoint_header_frame() {
+        let header = hex::decode(
+            include_str!("crawler/fixtures/mainnet-checkpoint-3520000-header.hex").trim(),
+        )
+        .unwrap();
+        assert_eq!(header.len(), CRAWLER_HEADER_LENGTH);
+        let mut body = BytesMut::from(&[1][..]);
+        body.extend_from_slice(&header);
+        assert_eq!(body.len(), MAX_CRAWLER_HEADERS_BODY_LENGTH);
+        let mut bytes = frame(MAGIC_MAINNET, HEADERS_COMMAND, &body);
+        let mut decoder = MessageCodec::crawler();
+        decoder.magic = MAGIC_MAINNET;
+        assert!(
+            matches!(decoder.decode(&mut bytes).unwrap(), Some(Message::Headers(headers)) if headers.headers.len() == 1)
+        );
+        assert!(bytes.is_empty());
     }
 }
