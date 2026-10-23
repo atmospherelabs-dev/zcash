@@ -15,6 +15,16 @@ pub const CHAIN_PROOF_TIMEOUT_SECS: u64 = 30;
 pub const CHAIN_PROOF: &str = "zcash-mainnet-checkpoint-v1";
 pub const CHAIN_BLOCK_HASH: &str =
     "00000000001cfe8c0d46d5f8a7f107546d56168fb5ab1cd66c8033390de10418";
+/// Match the crawler wire decoder's maximum addresses per Addr frame.
+pub const MAX_GOSSIP_TARGETS_PER_SOURCE: usize = 1_000;
+
+/// A directed address advertisement received in the advertiser's current session.
+/// The peer's advertised address timestamp is deliberately not used.
+#[derive(Debug, Clone, Copy)]
+pub struct GossipObservation {
+    pub observed_at: Instant,
+    pub observed_at_ms: u64,
+}
 
 pub fn unix_ms() -> u64 {
     SystemTime::now()
@@ -48,6 +58,8 @@ pub struct KnownNode {
     pub chain_proof_completed: bool,
     pub last_chain_verified: Option<Instant>,
     pub chain_verified_at_ms: Option<u64>,
+    /// Current-session gossip only; candidate targets have no reachability implied.
+    pub gossip: HashMap<SocketAddr, GossipObservation>,
     /// The time it took to complete a connection.
     pub handshake_time: Option<Duration>,
     /// The node's protocol version.
@@ -75,6 +87,7 @@ impl KnownNode {
     }
 
     pub fn invalidate_chain_proof(&mut self) {
+        self.gossip.clear();
         self.chain_proof_requested_at = None;
         self.chain_proof_completed = false;
         self.last_chain_verified = None;
@@ -145,19 +158,50 @@ pub struct KnownNetwork {
 }
 
 impl KnownNetwork {
-    /// Extends the list of known nodes and connections.
-    pub fn add_addrs(&self, source: SocketAddr, listening_addrs: &[SocketAddr]) {
+    /// Atomically qualify the advertiser and record directed, bounded gossip.
+    /// Targets enter discovery as candidates, never as verified active nodes.
+    pub fn record_qualified_addrs(
+        &self,
+        source: SocketAddr,
+        listening_addrs: &[SocketAddr],
+    ) -> bool {
+        let mut nodes = self.nodes.write();
         {
-            let connections = &mut self.connections.write();
-            for addr in listening_addrs {
-                connections.insert(KnownConnection::new(source, *addr));
+            let Some(node) = nodes.get_mut(&source) else {
+                return false;
+            };
+            if !node.recently_verified() {
+                return false;
+            }
+            node.gossip.retain(|_, observation| {
+                observation.observed_at.elapsed().as_secs() < LAST_SEEN_CUTOFF
+            });
+            let observation = GossipObservation {
+                observed_at: Instant::now(),
+                observed_at_ms: unix_ms(),
+            };
+            for addr in listening_addrs.iter().take(MAX_GOSSIP_TARGETS_PER_SOURCE) {
+                if *addr != source
+                    && (node.gossip.contains_key(addr)
+                        || node.gossip.len() < MAX_GOSSIP_TARGETS_PER_SOURCE)
+                {
+                    // Replacement refreshes a repeated observation; HashSet::insert
+                    // on the legacy undirected connection cannot do this.
+                    node.gossip.insert(*addr, observation);
+                }
             }
         }
-        let mut nodes = self.nodes.write();
-        nodes.entry(source).or_default();
-        listening_addrs.iter().for_each(|addr| {
+        for addr in listening_addrs.iter().take(MAX_GOSSIP_TARGETS_PER_SOURCE) {
             nodes.entry(*addr).or_default();
-        });
+        }
+        drop(nodes);
+
+        // Preserve legacy diagnostics; these pairs are not proof-qualified output.
+        let mut connections = self.connections.write();
+        for addr in listening_addrs.iter().take(MAX_GOSSIP_TARGETS_PER_SOURCE) {
+            connections.insert(KnownConnection::new(source, *addr));
+        }
+        true
     }
 
     /// Sets the node's connection state.
@@ -202,5 +246,128 @@ impl KnownNetwork {
                 conns.remove(&conn);
             }
         }
+
+        for node in self.nodes.write().values_mut() {
+            if node.recently_verified() {
+                node.gossip.retain(|_, observation| {
+                    observation.observed_at.elapsed().as_secs() < LAST_SEEN_CUTOFF
+                });
+            } else {
+                node.gossip.clear();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod gossip_tests {
+    use super::*;
+
+    fn qualified() -> KnownNode {
+        let mut node = KnownNode {
+            version_received: true,
+            verack_received: true,
+            ..Default::default()
+        };
+        assert!(node.record_verification());
+        assert!(node.record_chain_verification());
+        node
+    }
+
+    #[test]
+    fn gossip_requires_fresh_proof_and_does_not_qualify_target() {
+        let network = KnownNetwork::default();
+        let source = "192.0.2.1:8233".parse().unwrap();
+        let target = "192.0.2.2:8233".parse().unwrap();
+        assert!(!network.record_qualified_addrs(source, &[target]));
+        network.nodes.write().insert(source, KnownNode::default());
+        assert!(!network.record_qualified_addrs(source, &[target]));
+        assert_eq!(network.num_nodes(), 1);
+        network.nodes.write().insert(source, qualified());
+        assert!(network.record_qualified_addrs(source, &[target]));
+        assert!(!network.nodes.read()[&target].recently_verified());
+        assert!(network.nodes.read()[&target].gossip.is_empty());
+        network
+            .nodes
+            .write()
+            .get_mut(&source)
+            .unwrap()
+            .last_chain_verified = Some(Instant::now() - Duration::from_secs(VERIFIED_WINDOW_SECS));
+        assert!(!network.record_qualified_addrs(source, &[target]));
+    }
+
+    #[test]
+    fn gossip_is_directed_repeated_receipts_refresh_and_sessions_clear() {
+        let network = KnownNetwork::default();
+        let source = "192.0.2.1:8233".parse().unwrap();
+        let target = "192.0.2.2:8233".parse().unwrap();
+        network
+            .nodes
+            .write()
+            .extend([(source, qualified()), (target, qualified())]);
+        network.record_qualified_addrs(source, &[source, target]);
+        assert_eq!(network.nodes.read()[&source].gossip.len(), 1);
+        assert!(network.nodes.read()[&target].gossip.is_empty());
+        let old = Instant::now() - Duration::from_secs(30);
+        network
+            .nodes
+            .write()
+            .get_mut(&source)
+            .unwrap()
+            .gossip
+            .get_mut(&target)
+            .unwrap()
+            .observed_at = old;
+        network.record_qualified_addrs(source, &[target]);
+        assert!(network.nodes.read()[&source].gossip[&target].observed_at > old);
+        network.record_qualified_addrs(target, &[source]);
+        assert!(network.nodes.read()[&target].gossip.contains_key(&source));
+        network
+            .nodes
+            .write()
+            .get_mut(&source)
+            .unwrap()
+            .begin_attempt(Instant::now());
+        assert!(network.nodes.read()[&source].gossip.is_empty());
+        assert!(!network.record_qualified_addrs(source, &[target]));
+        network
+            .nodes
+            .write()
+            .get_mut(&target)
+            .unwrap()
+            .invalidate_chain_proof();
+        assert!(network.nodes.read()[&target].gossip.is_empty());
+    }
+
+    #[test]
+    fn gossip_storage_is_bounded_and_expired_receipts_are_pruned() {
+        let network = KnownNetwork::default();
+        let source = "192.0.2.1:8233".parse().unwrap();
+        network.nodes.write().insert(source, qualified());
+        let targets = (1..=MAX_GOSSIP_TARGETS_PER_SOURCE + 1)
+            .map(|port| SocketAddr::from(([192, 0, 2, 2], port as u16)))
+            .collect::<Vec<_>>();
+        network.record_qualified_addrs(source, &targets);
+        assert_eq!(
+            network.nodes.read()[&source].gossip.len(),
+            MAX_GOSSIP_TARGETS_PER_SOURCE
+        );
+        network.record_qualified_addrs(source, &targets[MAX_GOSSIP_TARGETS_PER_SOURCE..]);
+        assert_eq!(
+            network.nodes.read()[&source].gossip.len(),
+            MAX_GOSSIP_TARGETS_PER_SOURCE
+        );
+        for observation in network
+            .nodes
+            .write()
+            .get_mut(&source)
+            .unwrap()
+            .gossip
+            .values_mut()
+        {
+            observation.observed_at = Instant::now() - Duration::from_secs(LAST_SEEN_CUTOFF);
+        }
+        network.remove_old_connections();
+        assert!(network.nodes.read()[&source].gossip.is_empty());
     }
 }

@@ -140,7 +140,8 @@ impl Crawler {
 
     /// Checks to see if crawler should connect to the given address.
     pub fn should_connect(&self, addr: SocketAddr) -> bool {
-        if self.known_network.nodes().get(&addr).is_some() {
+        // Membership checks must not clone every node's retained advertisements.
+        if self.known_network.nodes.read().contains_key(&addr) {
             // Ensure that crawler is not exceeding the MAX_CONCURRENT_CONNECTIONS.
             if self.node().num_connected() + self.node().num_connecting()
                 >= MAX_CONCURRENT_CONNECTIONS.into()
@@ -217,26 +218,22 @@ impl Reading for Crawler {
     async fn process_message(&self, source: SocketAddr, message: Self::Message) -> io::Result<()> {
         match message {
             Message::Addr(addr) => {
-                // Unqualified peers cannot seed the crawl graph or cause an early
-                // disconnect before their chain challenge has completed.
-                if !self
-                    .known_network
-                    .nodes
-                    .read()
-                    .get(&source)
-                    .is_some_and(|node| node.chain_proof_completed)
-                {
-                    return Ok(());
-                }
                 let len = addr.addrs.len();
-                info!(parent: self.node().span(), "got {} address(es) from {}", len, source);
 
                 let mut listening_addrs = Vec::with_capacity(len);
                 for addr in &addr.addrs {
                     listening_addrs.push(addr.addr);
                 }
 
-                self.known_network.add_addrs(source, &listening_addrs);
+                // Qualification and recording share one node lock, so a reconnect
+                // cannot attach this advertisement to an earlier proof session.
+                if !self
+                    .known_network
+                    .record_qualified_addrs(source, &listening_addrs)
+                {
+                    return Ok(());
+                }
+                info!(parent: self.node().span(), "got {} address(es) from {}", len, source);
 
                 // Disconnect after getting more than 1 addresses or if the received address is
                 // not the same as the source address.
@@ -559,18 +556,74 @@ mod chain_proof_tests {
     async fn unverified_addr_does_not_seed_the_graph_or_disconnect() {
         let crawler = Crawler::new().await;
         let source = "192.0.2.1:16125".parse().unwrap();
+        let target = "192.0.2.2:8233".parse().unwrap();
         crawler
             .known_network
             .nodes
             .write()
             .insert(source, pending_node());
         crawler
-            .process_message(source, Message::Addr(Addr::empty()))
+            .process_message(
+                source,
+                Message::Addr(Addr::new(vec![
+                    ziggurat_zcash::protocol::payload::addr::NetworkAddr::new(target),
+                ])),
+            )
             .await
             .unwrap();
         assert_eq!(crawler.known_network.num_connections(), 0);
         assert_eq!(crawler.known_network.num_nodes(), 1);
         assert!(!crawler.known_network.nodes.read()[&source].recently_verified());
+        crawler.node().shut_down().await;
+    }
+
+    #[tokio::test]
+    async fn qualified_addr_records_receipt_time_and_expired_proof_cannot_seed_candidates() {
+        let crawler = Crawler::new().await;
+        let source = "192.0.2.1:8233".parse().unwrap();
+        let target = "192.0.2.2:8233".parse().unwrap();
+        let other = "192.0.2.3:8233".parse().unwrap();
+        let mut qualified = pending_node();
+        assert!(qualified.record_chain_verification());
+        crawler
+            .known_network
+            .nodes
+            .write()
+            .insert(source, qualified);
+        let mut advertised = ziggurat_zcash::protocol::payload::addr::NetworkAddr::new(target);
+        advertised.last_seen =
+            Some(time::OffsetDateTime::from_unix_timestamp(4_000_000_000).unwrap());
+        crawler
+            .process_message(source, Message::Addr(Addr::new(vec![advertised])))
+            .await
+            .unwrap();
+        let snapshot = NetworkMetrics::default().request_summary(&crawler);
+        assert_eq!(snapshot.gossip_edges.len(), 1);
+        assert!(snapshot.gossip_edges[0].observed_at_ms <= snapshot.generated_at_ms);
+        assert!(snapshot.gossip_edges[0].observed_at_ms < 4_000_000_000_000);
+        assert!(!crawler.known_network.nodes.read()[&target].recently_verified());
+        crawler
+            .known_network
+            .nodes
+            .write()
+            .get_mut(&source)
+            .unwrap()
+            .last_chain_verified =
+            Some(Instant::now() - Duration::from_secs(crate::network::VERIFIED_WINDOW_SECS));
+        crawler
+            .process_message(
+                source,
+                Message::Addr(Addr::new(vec![
+                    ziggurat_zcash::protocol::payload::addr::NetworkAddr::new(other),
+                ])),
+            )
+            .await
+            .unwrap();
+        assert!(!crawler.known_network.nodes.read().contains_key(&other));
+        assert!(NetworkMetrics::default()
+            .request_summary(&crawler)
+            .gossip_edges
+            .is_empty());
         crawler.node().shut_down().await;
     }
 
