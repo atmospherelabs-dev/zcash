@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     thread,
@@ -182,6 +183,9 @@ async fn main() {
             .insert(*addr, KnownNode::default());
     }
 
+    // Seeds stay known so a crawler can always re-bootstrap after pruning.
+    let protected_addrs: HashSet<SocketAddr> = seed_addrs.iter().copied().collect();
+
     let crawler_clone = crawler.clone();
     let crawling_loop_task = tokio::spawn(async move {
         let crawler = crawler_clone;
@@ -256,6 +260,10 @@ async fn main() {
             // Always publish a heartbeat, including an empty graph after expiry.
             network_metrics.update_graph(&crawler);
             crawler.known_network.remove_old_connections();
+            let pruned = crawler.known_network.prune_nodes(&protected_addrs);
+            if pruned > 0 {
+                info!(parent: crawler.node().span(), "pruned {} stale addrs, {} known", pruned, crawler.known_network.num_nodes());
+            }
             let new_summary = network_metrics.request_summary(&crawler);
             *summary_snapshot.lock() = new_summary;
 
